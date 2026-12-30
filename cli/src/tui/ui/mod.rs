@@ -240,6 +240,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         let (prompt, hint) = match &app.asking {
             Some(Ask::Rename(name)) => (tr!("new name for «{name}»: ", "новое имя «{name}»: "), trs!("Enter — rename · Esc", "Enter — переименовать · Esc")),
             Some(Ask::MergeInto(name)) => (tr!("merge «{name}» into: ", "свести «{name}» в: "), trs!("part of a name · Enter — choose · Esc", "часть имени · Enter — выбрать · Esc")),
+            Some(Ask::OperationDescription(id)) => (tr!("description #{id}: ", "описание #{id}: "), "Enter · Esc"),
             Some(Ask::OperationNote(id)) => (
                 tr!("note on #{id}: ", "заметка на #{id}: "),
                 trs!("what the bank did not write · empty — remove · Enter · Esc", "то, чего банк не написал · пусто — снять · Enter · Esc"),
@@ -397,10 +398,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         None => {
             // As many as fit, whole — a hint cut in half helps nobody — and
             // `?` always last: it is where the rest are.
-            let all: Vec<String> = action::hints(app.screen)
-                .into_iter()
-                .map(|(key, label)| format!("{} {label}", key_label(key)))
-                .collect();
+            let all: Vec<String> = if app.screen == Screen::Operations {
+                vec![trs!("/ Search", "/ Поиск"), trs!("x Actions", "x Действия"), trs!("d Dates", "d Период"), trs!("a Account", "a Счёт"), trs!("Space Mark", "Space Отметить"), trs!("? Help", "? Помощь")].into_iter().map(str::to_string).collect()
+            } else {
+                action::hints(app.screen).into_iter().map(|(key, label)| format!("{} {label}", key_label(key))).collect()
+            };
             let help = all.iter().find(|h| h.starts_with("? ")).cloned().unwrap_or_default();
             let room = (area.width as usize).saturating_sub(help.chars().count() + 5);
             let mut shown: Vec<&str> = Vec::new();
@@ -533,6 +535,14 @@ fn bag_text(bag: &potok_core::MoneyBag) -> String {
 
 /// What to write in the category column: for what does not enter the flows —
 /// what it is, rather than a category.
+/// A concise label for legacy adjustments whose reason was also the title.
+fn operation_label(operation: &potok_core::query::OperationLine) -> String {
+    if operation.role == "correction" && operation.description.starts_with("Корректировка баланса при сверке") {
+        return trs!("Balance correction", "Корректировка баланса").to_string();
+    }
+    operation.counterparty.as_deref().filter(|s| !s.is_empty()).unwrap_or(&operation.description).to_string()
+}
+
 fn kind_column(operation: &potok_core::query::OperationLine) -> String {
     if operation.removed {
         return trs!("removed", "убрана").into();
@@ -542,6 +552,7 @@ fn kind_column(operation: &potok_core::query::OperationLine) -> String {
         ("transfer", Some(other)) => format!("← {other}"),
         ("transfer", None) => trs!("transfer", "перевод").into(),
         ("debt_movement", _) => trs!("debt", "долг").into(),
+        ("correction", _) => trs!("correction", "корректировка").into(),
         ("excluded", _) => trs!("not counted", "не считается").into(),
         ("passthrough", _) => trs!("transit", "транзит").into(),
         _ => operation.category.clone().unwrap_or_else(|| "—".into()),
@@ -1137,4 +1148,39 @@ mod tests {
         assert_eq!(fit("НОРТУИНД БЪЛГАРИЯ ЕООД", 10).chars().count(), 10);
         assert_eq!(fit("So\u{fb01}a", 3).chars().count(), 3);
     }
+    #[test]
+    fn operation_headers_and_manual_corrections_work_across_themes_and_widths() {
+        let mut app = app();
+        let new = potok_core::edit::NewOperation { account_id: 1, occurred_on: app.today, effect_minor: 100,
+            who: "Reconciliation reason".into(), category: None };
+        potok_core::edit::add_correction(&mut app.conn, &new).unwrap();
+        app.reload().unwrap(); app.screen = Screen::Operations; app.refresh_detail().unwrap();
+        let previous = theme::current();
+        for palette in theme::Theme::ALL {
+            theme::set(palette);
+            for width in [80, 140] {
+                let text = render(&app, width, 30);
+                assert!(text.contains("Counterparty") && text.contains("Amount"), "{text}");
+                assert!(text.contains("Balance correction") && text.contains("correction"), "{text}");
+                assert!(text.contains("x Actions"), "{text}");
+            }
+        }
+        theme::set(previous);
+    }
+
+    #[test]
+    fn bank_source_is_collapsed_until_requested() {
+        let mut app = app();
+        app.conn.execute_batch("insert into import_file(id,sha256,bank,filename,archived_at,account_id) values(1,'source-test','revolut','bank.pdf','missing-test.pdf',1);
+            insert into import_row(id,file_id,line_no,raw,signature,pending) values(1,1,1,'BANK EVIDENCE','test',0);
+            update operation set import_row_id=1 where id=1;").unwrap();
+        app.reload().unwrap(); app.screen=Screen::Operations; app.refresh_detail().unwrap();
+        let collapsed = render(&app, 140, 35);
+        assert!(collapsed.contains("Source collapsed") && !collapsed.contains("BANK EVIDENCE"), "{collapsed}");
+        app.run_action(crate::tui::app::MenuAction::ToggleSource).unwrap();
+        let expanded = render(&app, 140, 35);
+        assert!(expanded.contains("BANK EVIDENCE"), "{expanded}");
+        assert!(potok_core::edit::set_description(&app.conn,1,"changed bank text").is_err());
+    }
+
 }

@@ -9,6 +9,7 @@ impl App {
 
     pub(super) fn run(&mut self, action: MenuAction) -> Result<()> {
         match action {
+            MenuAction::ToggleSource => { self.show_source = !self.show_source; }
             MenuAction::OpenOperation(id) => return self.open_operation(id),
             MenuAction::TakeRefunds => {
                 let (counted, moved) = potok_core::counterparty::take_refunds(&mut self.conn)?;
@@ -163,6 +164,11 @@ impl App {
                     outcome.debt_movements,
                     outcome.duplicates_skipped
                 ));
+                let financial = match potok_core::import::store::balance_review(&self.conn, review.plan.account_id, &review.path, &review.statement)? {
+                    Some(check) => tr!("bank {} · ledger {} · difference {}", "банк {} · база {} · разница {}", check.bank, check.ledger, check.difference),
+                    None => trs!("bank balance unknown — manual reconciliation needed", "банковский остаток неизвестен — нужна ручная сверка").to_string(),
+                };
+                self.status = Some(tr!("written {} · rehearsal passed · {}", "записано {} · обкатка пройдена · {}", outcome.operations_created, financial));
                 // iCard prints no balance, so nothing in the statement can
                 // say a row is missing or doubled; only the bank can. Ask
                 // now, while the app is open next to it — the 2026-10-18
@@ -265,6 +271,7 @@ impl App {
                     Ask::Note(name) => potok_core::detail::counterparty(&self.conn, name)?.and_then(|c| c.note).unwrap_or_default(),
                     Ask::MergeInto(_) | Ask::Respell(_) | Ask::Alias(_) => String::new(),
                     // What is already written is edited.
+                    Ask::OperationDescription(id) => detail::operation(&self.conn, *id)?.map(|op| op.line.description).unwrap_or_default(),
                     Ask::OperationNote(id) => detail::operation(&self.conn, *id)?.and_then(|op| op.note).unwrap_or_default(),
                     Ask::StatementsDir => self.statements_folder(),
                     Ask::BackupDir => self.backup_dir().map(|d| d.display().to_string()).unwrap_or_default(),

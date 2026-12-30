@@ -248,6 +248,20 @@ pub(crate) fn partners(conn: &Connection, account: i64, currency: &str, effect: 
 /// «This is a transfer between my own»: pairs two operations. The same
 /// conditions as in `transfer_candidates` are checked here once more — they
 /// hold invariant 3, and a button must not be the only guard.
+/// Rename a manually entered operation without changing money or bank evidence.
+pub fn set_description(conn: &Connection, id: i64, text: &str) -> Result<()> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "description cannot be empty");
+    crate::db::atomic(conn, || {
+        let (was, imported): (String, Option<i64>) = conn.query_row(
+            "select coalesce(description,''), import_row_id from operation where id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        anyhow::ensure!(imported.is_none(), "bank descriptions cannot be renamed; use a note");
+        conn.execute("update operation set description=?2 where id=?1", params![id, text])?;
+        crate::journal::log(conn, &format!("description #{id}: {text}"), Some(crate::journal::Undo::OperationDescription(id, was)))?;
+        Ok(())
+    })
+}
+
 /// An own note on an operation: what the bank did not write. Empty clears it.
 /// Editable always: a note moves no money, and invariant 8 does not touch it.
 pub fn set_note(conn: &Connection, id: i64, note: &str) -> Result<()> {
@@ -592,6 +606,24 @@ pub fn add_operation(conn: &mut Connection, new: &NewOperation) -> Result<i64> {
     let id = insert(&transaction, new)?;
     let what = crate::journal::describe(&transaction, id);
     crate::journal::log(&transaction, &crate::tr!("entered by hand {what}", "введена руками {what}"), Some(crate::journal::Undo::Remove(id)))?;
+    transaction.commit()?;
+    Ok(id)
+}
+
+/// An explicit balance adjustment, excluded from income and spending.
+/// The reason is retained in the operation and the undoable journal entry.
+pub fn add_correction(conn: &mut Connection, new: &NewOperation) -> Result<i64> {
+    anyhow::ensure!(new.category.is_none(), "a balance correction cannot have a category");
+    let transaction = conn.transaction()?;
+    let mut short = new.clone();
+    short.who = crate::tr!("Balance correction", "Корректировка баланса");
+    let id = insert(&transaction, &short)?;
+    transaction.execute(
+        "update operation set role = 'correction', counterparty_id = null, note = ?2 where id = ?1",
+        params![id, new.who],
+    )?;
+    let what = crate::journal::describe(&transaction, id);
+    crate::journal::log(&transaction, &crate::tr!("balance correction {what}", "корректировка баланса {what}"), Some(crate::journal::Undo::Remove(id)))?;
     transaction.commit()?;
     Ok(id)
 }
@@ -1155,5 +1187,27 @@ mod tests {
         crate::debt::link(&mut conn, debt_id, 2).unwrap();
         assert!(remove_operation(&mut conn, 1).is_err(), "removing the issue while repayment stands would make debt negative");
         assert!(crate::verify::run(&conn).unwrap().ok());
+    }
+}
+
+#[cfg(test)]
+mod correction_metadata_tests {
+    use super::*;
+    #[test]
+    fn correction_title_is_editable_and_undoable_without_changing_money_or_note() {
+        let mut conn = crate::db::open_memory().unwrap();
+        let account = crate::account::create(&conn, "Bank", "EUR", "BANK", 0).unwrap();
+        let new = NewOperation { account_id: account, occurred_on: chrono::NaiveDate::from_ymd_opt(2026,11,2).unwrap(), effect_minor: 100, who: "Unexplained difference".into(), category: None };
+        let id = add_correction(&mut conn, &new).unwrap();
+        let before = crate::detail::operation(&conn, id).unwrap().unwrap();
+        set_description(&conn, id, "Opening reconciliation").unwrap();
+        let entry = crate::journal::entries(&conn, 1).unwrap()[0].id;
+        let after = crate::detail::operation(&conn, id).unwrap().unwrap();
+        assert_eq!(after.line.description, "Opening reconciliation");
+        assert_eq!(after.note, before.note);
+        assert_eq!(after.line.amount, before.line.amount);
+        assert_eq!(after.role, "correction");
+        crate::journal::undo(&mut conn, entry).unwrap();
+        assert_eq!(crate::detail::operation(&conn, id).unwrap().unwrap().line.description, before.line.description);
     }
 }

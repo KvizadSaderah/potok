@@ -68,7 +68,7 @@ pub(super) fn draw_accounts(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let width = inner.width as usize;
-    let height = (inner.height as usize).saturating_sub(3).clamp(1, 10);
+    let height = (inner.height as usize).saturating_sub(8).clamp(1, 10);
     let points = view.days.len().max(1);
     let column = (width / points).clamp(3, 9);
     let thick = column.saturating_sub(2).max(1);
@@ -113,6 +113,14 @@ pub(super) fn draw_accounts(frame: &mut Frame, area: Rect, app: &App) {
         moved.push(Span::styled(format!("{}{}", if m.debts.minor() > 0 { "+" } else { "" }, m.debts), theme::value()));
     }
     lines.push(Line::from(moved));
+    if let Some((_, snapshot)) = app.bank_snapshots.iter().find(|(id, _)| *id == account.id) {
+        lines.push(Line::raw(""));
+        lines.push(hint_line(&tr!("PDF snapshot · {} · not live", "Снимок PDF · {} · не онлайн", snapshot.on)));
+        lines.push(kv(trs!("Bank posted", "Проведено"), snapshot.bank.to_string()));
+        lines.push(kv(trs!("PDF pending", "Pending PDF"), snapshot.pending.to_string()));
+        lines.push(hint_line(trs!("Available: check bank · PDF may omit holds outside its period", "Доступно: уточнить в банке · PDF может не содержать все блокировки")));
+        lines.push(hint_line(&snapshot.source));
+    }
     rows_of(frame, inner, lines);
 }
 

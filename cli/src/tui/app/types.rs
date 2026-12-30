@@ -230,6 +230,7 @@ pub enum Ask {
     Alias(String),
     /// An own note on an operation.
     OperationNote(i64),
+    OperationDescription(i64),
     /// Whom to fold this counterparty into — part of a name.
     MergeInto(String),
     /// Whose counterparty this operation's really is.
@@ -389,6 +390,7 @@ pub enum DetailItem {
 /// What a menu item does. Each is one call into `potok_core::edit`, or a move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
+    ToggleSource,
     OpenOperation(i64),
     RemoveOperation(i64),
     RestoreOperation(i64),
