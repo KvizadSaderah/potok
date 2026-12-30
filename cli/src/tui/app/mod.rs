@@ -135,7 +135,10 @@ pub struct App {
     /// The journal folded by counterparty (`f`).
     pub fold: bool,
     /// Transfers between own accounts left out of the journal (`t`).
+    pub bank_snapshots: Vec<(i64, potok_core::import::store::BalanceReview)>,
+    snapshot_import_ids: Vec<i64>,
     pub hide_transfers: bool,
+    pub show_source: bool,
     /// What the Accounts screen draws beside each account, in its order.
     pub account_views: Vec<AccountView>,
     /// Why the last copy to Google Drive failed, if it did.
@@ -255,7 +258,10 @@ impl App {
             return_to: None,
             order: query::Order::Date,
             fold: false,
+            bank_snapshots: Vec::new(),
+            snapshot_import_ids: Vec::new(),
             hide_transfers: false,
+            show_source: false,
             account_views: Vec::new(),
             cloud_error: None,
             read_only: None,
@@ -287,6 +293,11 @@ impl App {
         self.reload_flows()?;
         self.debts = query::debts(&self.conn, true)?;
         self.imports = query::import_journal(&self.conn)?;
+        let ids: Vec<i64> = self.imports.iter().map(|f| f.id).collect();
+        if ids != self.snapshot_import_ids {
+            self.bank_snapshots = potok_core::import::store::latest_balance_reviews(&self.conn)?;
+            self.snapshot_import_ids = ids;
+        }
         self.counterparties = query::counterparties(&self.conn)?;
         self.duplicates = potok_core::reconcile::duplicates(&self.conn, None)?;
         self.changes = potok_core::journal::entries(&self.conn, 1000)?;

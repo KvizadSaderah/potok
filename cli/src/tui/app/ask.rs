@@ -204,6 +204,9 @@ impl App {
                     Err(error) => tr!("not written: {error}", "не записано: {error}"),
                 });
             }
+            Ask::OperationDescription(id) => {
+                potok_core::edit::set_description(&self.conn, id, &text)?;
+            }
             Ask::OperationNote(id) => {
                 let done = potok_core::edit::set_note(&self.conn, id, &text);
                 self.status = Some(match done {

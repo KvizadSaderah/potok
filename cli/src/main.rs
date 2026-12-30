@@ -28,6 +28,7 @@ potok — a local ledger
   potok account add <name>     create an account
   potok account rename <name> --into <new> | archive <name> | unarchive <name> | opening <name> <amount>
   potok import <file>          review a statement and write it
+  potok correction <account> <+/-amount> <reason> [--on date]   explicit balance correction, outside flows
   potok imports                what was imported
   potok unimport <number>      roll an import back whole
   potok accounts               accounts and their balances
@@ -88,6 +89,8 @@ Flags:
   --opening <amount> opening balance of the account being created
   --user <prefix>    whose ledger to migrate — the start of the user_id in saldo
   --on <date>        the day the bank balance is for (default today)
+  --accept-hint <line>  accept a reviewed import hint (repeatable)
+  --reject-hint <line>  reject a specific import hint (repeatable)
   --dry-run          only review and show, write nothing
   --version, -V      version and the commit it was built from
   --check            update: say what is installed and what the source has, build nothing
@@ -108,6 +111,7 @@ potok — локальный леджер
   potok account add <имя>      создать счёт
   potok account rename <имя> --into <новое> | archive <имя> | unarchive <имя> | opening <имя> <сумма>
   potok import <файл>          разобрать выписку и записать
+  potok correction <счёт> <+/-сумма> <причина> [--on дата]   корректировка баланса вне доходов и расходов
   potok imports                что загружалось
   potok unimport <номер>       откатить загрузку целиком
   potok accounts               счета и их балансы
@@ -200,6 +204,8 @@ struct Args {
     pull: bool,
     /// `counterparty note`: clear the note.
     clear: bool,
+    reject_hints: Vec<usize>,
+    accept_hints: Vec<usize>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -224,6 +230,8 @@ fn parse_args() -> Result<Args> {
         check: false,
         pull: false,
         clear: false,
+        reject_hints: Vec::new(),
+        accept_hints: Vec::new(),
     };
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
@@ -242,6 +250,8 @@ fn parse_args() -> Result<Args> {
             "--on" => args.on = Some(raw.next().with_context(|| tr!("--on expects a date YYYY-MM-DD", "--on ждёт дату ГГГГ-ММ-ДД"))?),
             "--project" => args.project = Some(raw.next().with_context(|| tr!("--project expects a Google Cloud project id", "--project ждёт id проекта Google Cloud"))?),
             "--email" => args.email = Some(raw.next().with_context(|| tr!("--email expects an address", "--email ждёт адрес"))?),
+            "--accept-hint" => args.accept_hints.push(raw.next().context("--accept-hint expects a source line number")?.parse()?),
+            "--reject-hint" => args.reject_hints.push(raw.next().context("--reject-hint expects a source line number")?.parse()?),
             "--dry-run" => args.dry_run = true,
             "--check" => args.check = true,
             "--pull" => args.pull = true,
@@ -446,7 +456,7 @@ fn run() -> Result<()> {
         "unimport" => cmd_unimport(&args),
         "account" => cmd_account(&args),
         "accounts" => cmd_accounts(&args),
-        "add" => cmd_add(&args),
+        "add" | "correction" => cmd_add(&args),
         "counterparties" => cmd_counterparties(&args),
         "categorize" => cmd_categorize(&args),
         "counterparty" => cmd_counterparty(&args),
@@ -818,7 +828,8 @@ fn cmd_import(args: &Args) -> Result<()> {
         say(trs!("total", "итог"), totals.opening.minor() - out + inn, totals.closing.minor());
     }
 
-    let mut conn = open(args)?;
+    let mut conn = if args.dry_run { db::open_read_only(&db_path(args)?)? } else { open(args)? };
+    settings::apply_language(&conn)?;
     let account = match args.account.clone() {
         Some(name) => name,
         None => import::review::account_for(&conn, &statement)?.with_context(|| {
@@ -836,21 +847,33 @@ fn cmd_import(args: &Args) -> Result<()> {
         })?,
     };
     let today = chrono::Local::now().date_naive();
-    let plan = import::review::plan(&conn, &account, &path, &statement, today)?;
+    let mut plan = import::review::plan(&conn, &account, &path, &statement, today)?;
+    for line in &args.reject_hints {
+        let row = plan.rows.iter_mut().find(|r| r.line_no == *line).context("--reject-hint: source line not found")?;
+        anyhow::ensure!(row.hint.is_some(), "--reject-hint: no hint on this line");
+        row.accept_hint = false;
+    }
+    for line in &args.accept_hints {
+        anyhow::ensure!(!args.reject_hints.contains(line), "a hint cannot be both accepted and rejected");
+        let row = plan.rows.iter_mut().find(|r| r.line_no == *line).context("--accept-hint: source line not found")?;
+        anyhow::ensure!(row.hint.is_some(), "--accept-hint: no hint on this line");
+        row.accept_hint = true;
+    }
     if plan.already_imported {
         say!("\nthis file is already imported — nothing written", "\nэтот файл уже загружен — ничего не записано");
         return Ok(());
     }
     print_plan(&plan);
+    println!("Technical review only: financial reconciliation is separate. Source line numbers identify hints (--reject-hint <line>). ");
 
     if args.dry_run {
         say!("\n--dry-run: nothing written", "\n--dry-run: ничего не записано");
         return Ok(());
     }
 
-        // From the command line every hint is accepted: there is nobody here to
-        // ask. A hint can be refused in the interface, and what is done can be
-        // rolled back with `potok unimport`.
+    // Every proposed link needs an explicit CLI decision before writing.
+    let undecided: Vec<usize> = plan.rows.iter().filter(|r| r.write && r.hint.is_some() && !args.accept_hints.contains(&r.line_no) && !args.reject_hints.contains(&r.line_no)).map(|r| r.line_no).collect();
+    anyhow::ensure!(undecided.is_empty(), "review these hints explicitly with --accept-hint or --reject-hint: {undecided:?}; nothing written");
     let outcome = import::store::apply(
         &mut conn,
         &path,
@@ -886,6 +909,11 @@ fn cmd_import(args: &Args) -> Result<()> {
         say!("  declined by choice:      {}", "  не записано по решению:  {}", outcome.declined);
     }
     say!("  source in the archive:   {}", "  исходник в архиве:       {}", outcome.archived_at.display());
+    println!("Rehearsal: passed; technical checks passed. Financial check:");
+    match import::store::balance_review(&conn, plan.account_id, &path, &statement)? {
+        Some(check) => println!("  {}: ledger {}, bank {}, difference {} · {}", check.on, check.ledger, check.bank, check.difference, if check.difference.minor()==0 { "MATCHED" } else { "MISMATCH — no automatic correction" }),
+        None => println!("  UNKNOWN — this PDF has no declared closing balance"),
+    }
     say!("  roll back: potok unimport {}", "  откатить: potok unimport {}", outcome.file_id);
     Ok(())
 }
@@ -902,7 +930,8 @@ fn print_plan(plan: &import::review::Plan) {
         plan.count(RowStatus::Pending)
     );
     for row in plan.rows.iter().filter(|r| r.status == RowStatus::New) {
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = vec![format!("line {}", row.line_no)];
+        if row.hint.is_some() && !row.accept_hint { notes.push("hint declined".into()); }
         match &row.hint {
             Some(Hint::Transfer { with }) => notes.push(tr!("transfer ↔ {} #{}", "перевод ↔ {} #{}", with.account, with.id)),
             Some(Hint::Debt { counterparty, kind, .. }) => notes.push(tr!(
@@ -1078,7 +1107,12 @@ fn cmd_add(args: &Args) -> Result<()> {
         who: who.join(" "),
         category: args.category.clone(),
     };
-    let id = potok_core::edit::add_operation(&mut conn, &new)?;
+    let id = if args.command.as_deref() == Some("correction") {
+        anyhow::ensure!(amount.starts_with('+') || amount.starts_with('-'), "correction requires an explicit + or - sign");
+        potok_core::edit::add_correction(&mut conn, &new)?
+    } else {
+        potok_core::edit::add_operation(&mut conn, &new)?
+    };
     let line = query::operation_by_id(&conn, id)?.with_context(|| tr!("the operation just written cannot be read", "только что записанная операция не читается"))?;
     println!(
         "#{} {} {} {} {}",
@@ -1135,6 +1169,9 @@ fn cmd_op(args: &Args) -> Result<()> {
                 removed.operations,
                 removed.debt_movements
             );
+        }
+        Some("description") => {
+            potok_core::edit::set_description(&conn, id, &args.positional[2..].join(" "))?;
         }
         Some("note") => {
             // With no text — show it, as for a counterparty; --clear removes it.

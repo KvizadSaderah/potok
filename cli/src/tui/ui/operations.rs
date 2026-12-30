@@ -38,6 +38,7 @@ pub(super) fn draw_operations(frame: &mut Frame, area: Rect, app: &App) {
     if !app.marked.is_empty() {
         title.push_str(&tr!(" · marked {} — x", " · отмечено {} — x", app.marked.len()));
     }
+    if app.hide_transfers { title.push_str(trs!(" · transfers hidden", " · переводы скрыты")); }
     let block = pane_focused(&title, app.focus == Focus::List);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -81,7 +82,7 @@ pub(super) fn draw_operations(frame: &mut Frame, area: Rect, app: &App) {
     let account_width = if width >= 70 { 11 } else { 0 };
     let category_width = if width >= 60 { 19 } else { 0 };
     let who_width = width.saturating_sub(3 + category_width + account_width + amount_width + 2).max(6);
-    let (from, to) = window(cursor_row, rows.len(), inner.height as usize);
+    let (from, to) = window(cursor_row, rows.len(), (inner.height as usize).saturating_sub(1));
     let lines: Vec<Line> = rows[from..to]
         .iter()
         .map(|row| match *row {
@@ -113,7 +114,7 @@ pub(super) fn draw_operations(frame: &mut Frame, area: Rect, app: &App) {
                     };
                     (route, theme::label())
                 } else {
-                    let name = op.counterparty.as_deref().filter(|n| !n.is_empty()).unwrap_or(&op.description).to_string();
+                    let name = operation_label(op);
                     (name, if op.removed { theme::label() } else { theme::value() })
                 };
                 let category = if transfer { trs!("transfer", "перевод").to_string() } else { kind_column(op) };
@@ -125,7 +126,7 @@ pub(super) fn draw_operations(frame: &mut Frame, area: Rect, app: &App) {
                 };
                 let (amount, amount_style, tail) = if transfer {
                     (op.amount.abs().to_string(), theme::label(), " ⇄")
-                } else if op.removed {
+                } else if op.removed || matches!(op.role.as_str(), "correction" | "passthrough" | "opening_balance") {
                     (op.amount.to_string(), theme::label(), "  ")
                 } else {
                     (op.amount.to_string(), theme::money(op.amount.minor()), "  ")
@@ -147,7 +148,12 @@ pub(super) fn draw_operations(frame: &mut Frame, area: Rect, app: &App) {
             }
         })
         .collect();
-    rows_of(frame, inner, lines);
+    let mut columns = vec![Span::styled(format!("   {:<who_width$}", trs!("Counterparty", "Контрагент")), theme::label())];
+    if category_width > 0 { columns.push(Span::styled(format!(" {:<w$}", trs!("Category / type", "Категория / тип"), w=category_width-1), theme::label())); }
+    if account_width > 0 { columns.push(Span::styled(format!(" {:<w$}", trs!("Account", "Счёт"), w=account_width-1), theme::label())); }
+    columns.push(Span::styled(format!("{:>amount_width$}", trs!("Amount", "Сумма")), theme::label()));
+    let mut all = vec![Line::from(columns)]; all.extend(lines);
+    rows_of(frame, inner, all);
 }
 
 /// The journal folded by counterparty: who, how many times, how much.

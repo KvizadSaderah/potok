@@ -868,8 +868,9 @@ mod tests {
         assert!(look.iter().any(|r| r.go == app::HomeGo::Categorise), "{:?}", look.iter().map(|r| &r.text).collect::<Vec<_>>());
         assert_eq!(app.home_right_len(), look.len() + 1, "plus the debt row");
 
-        // Tab takes the cursor right, Enter on the debt opens «Debts».
+        // Skip the month pane when it is present; the next pane is the right stack.
         keys(&mut app, &[KeyCode::Tab]);
+        if app.focus == app::Focus::List { keys(&mut app, &[KeyCode::Tab]); }
         assert_eq!(app.focus, app::Focus::Detail, "the cursor is on the right");
         for _ in 0..look.len() {
             keys(&mut app, &[KeyCode::Down]);

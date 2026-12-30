@@ -72,6 +72,7 @@ pub struct PlannedRow {
 
 #[derive(Debug, Clone)]
 pub struct Plan {
+    pub revision: (i64, u64),
     pub account_id: i64,
     pub account: String,
     pub sha: String,
@@ -129,10 +130,14 @@ pub fn plan(conn: &Connection, account_name: &str, path: &Path, statement: &Stat
     let typical = typical_amount(conn, account_id)?;
     let mut used: Vec<i64> = Vec::new();
     let mut rows = Vec::new();
+    let mut occurrences = std::collections::HashMap::new();
     for row in &statement.rows {
+        let signature = store::signature(account_id, row);
+        let ordinal = occurrences.entry((signature.clone(), row.amount.minor().signum())).or_insert(0usize);
+        if row.posted { *ordinal += 1; }
         let status = if !row.posted {
             RowStatus::Pending
-        } else if store::seen_elsewhere(conn, &store::signature(account_id, row), None)? {
+        } else if *ordinal <= store::occurrences_elsewhere(conn, &signature, row.amount.minor(), None)? {
             RowStatus::Duplicate
         } else {
             RowStatus::New
@@ -172,6 +177,7 @@ pub fn plan(conn: &Connection, account_name: &str, path: &Path, statement: &Stat
             let by_hand: bool = conn.query_row(
                 "select exists (select 1 from operation
                   where account_id = ?1 and effect_minor = ?2 and state = 'POSTED' and import_row_id is null
+                    and role in ('income','expense')
                     and abs(julianday(date(occurred_at)) - julianday(date(?3))) <= 1)",
                 params![account_id, effect, on],
                 |r| r.get(0),
@@ -196,7 +202,12 @@ pub fn plan(conn: &Connection, account_name: &str, path: &Path, statement: &Stat
             flags,
         });
     }
-    Ok(Plan { account_id, account: account_name.to_string(), sha, already_imported, rows })
+    Ok(Plan { revision: revision(conn)?, account_id, account: account_name.to_string(), sha, already_imported, rows })
+}
+
+/// Changes by this connection and commits by other connections both invalidate a review.
+pub(crate) fn revision(conn: &Connection) -> Result<(i64, u64)> {
+    Ok((conn.query_row("pragma data_version", [], |r| r.get(0))?, conn.total_changes()))
 }
 
 /// The debt a row asks for: this counterparty's debt, or a debt this
@@ -502,4 +513,17 @@ Oct 18, 2026 Hosting €6.60
         assert!(!looks_like_person("Transfer to 91017809780 / EUR from 20177318399"));
         assert!(!looks_like_person("Apple Pay deposit"));
     }
+    #[test]
+    fn a_balance_correction_does_not_suppress_a_real_bank_payment() {
+        let conn = ledger();
+        conn.execute_batch("insert into operation(account_id,role,occurred_at,amount_minor,currency,effect_minor,description)
+            values(2,'correction','2026-10-17T00:00:00Z',500,'EUR',-500,'Balance correction')").unwrap();
+        let statement = import::parse(REVOLUT).unwrap();
+        let path = file("correction-not-payment.txt", REVOLUT);
+        let review = plan(&conn, "Revolut", &path, &statement, day("2026-10-18")).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(!review.rows[1].flags.contains(&Flag::ByHand));
+        assert!(review.rows[1].write);
+    }
+
 }

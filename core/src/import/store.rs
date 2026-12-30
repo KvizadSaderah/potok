@@ -99,13 +99,14 @@ pub(crate) struct Account {
 /// The same signature has already become an operation from another file —
 /// overlapping statement periods. `file_id` is this file, if already written:
 /// rows of one file are not duplicates of each other, two 0.50 fees are real.
-pub(crate) fn seen_elsewhere(conn: &Connection, signature: &str, file_id: Option<i64>) -> Result<bool> {
+/// Existing occurrences, preserving multiplicity and direction. Old signature
+/// strings stay compatible; signed effects distinguish payments from refunds.
+pub(crate) fn occurrences_elsewhere(conn: &Connection, signature: &str, effect: i64, file_id: Option<i64>) -> Result<usize> {
     Ok(conn.query_row(
-        "select exists (select 1 from operation o join import_row r on r.id = o.import_row_id
-                         where r.signature = ?1 and r.file_id <> ?2)",
-        params![signature, file_id.unwrap_or(-1)],
-        |r| r.get(0),
-    )?)
+        "select count(*) from operation o join import_row r on r.id=o.import_row_id
+         where r.signature=?1 and r.file_id<>?2
+           and (o.effect_minor=0 or (o.effect_minor>0)=(?3>0))",
+        params![signature, file_id.unwrap_or(-1), effect], |r| r.get::<_, i64>(0))? as usize)
 }
 
 pub(crate) fn find_account(conn: &Connection, name: &str) -> Result<Account> {
@@ -123,6 +124,49 @@ pub(crate) fn find_account(conn: &Connection, name: &str) -> Result<Account> {
         ))
     };
     Ok(Account { id, currency: Currency::new(&currency)? })
+}
+
+#[derive(Debug, Clone)]
+pub struct BalanceReview {
+    pub source: String,
+    pub on: String,
+    pub ledger: crate::Money,
+    pub bank: crate::Money,
+    pub pending: crate::Money,
+    pub difference: crate::Money,
+}
+
+/// A statement snapshot, not a live available balance. Pending covers this PDF's period only.
+pub fn balance_review(conn: &Connection, account_id: i64, path: &Path, statement: &Statement) -> Result<Option<BalanceReview>> {
+    let text = super::pdf::text_of(path)?;
+    balance_review_text(conn, account_id, path, statement, &text)
+}
+
+fn balance_review_text(conn: &Connection, account_id: i64, path: &Path, statement: &Statement, text: &str) -> Result<Option<BalanceReview>> {
+    let Some(totals) = super::revolut::declared_totals(text) else { return Ok(None) };
+    let Some(on) = statement.rows.iter().map(|r| r.occurred_on).max() else { return Ok(None) };
+    let ledger = crate::reconcile::balance_on(conn, account_id, &on.to_string())?;
+    Ok(Some(BalanceReview { source: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: on.to_string(), ledger, bank: totals.closing,
+        pending: crate::Money::new(statement.rows.iter().filter(|r| !r.posted).map(|r| r.amount.minor().abs()).sum(), statement.currency),
+        difference: crate::Money::new(ledger.minor() - totals.closing.minor(), statement.currency) }))
+}
+
+/// Latest archived statement per account, with a traceable PDF snapshot.
+/// Older pending rows are never added: they may have posted or been released.
+pub fn latest_balance_reviews(conn: &Connection) -> Result<Vec<(i64, BalanceReview)>> {
+    let mut stmt = conn.prepare("select f.account_id, f.archived_at, f.filename from import_file f where f.bank='revolut' and f.account_id is not null and f.id=(select max(g.id) from import_file g where g.account_id=f.account_id and g.bank='revolut')")?;
+    let files = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (account, path, name) in files {
+        let parsed = (|| -> Result<Option<BalanceReview>> {
+            let path = Path::new(&path);
+            let text = super::pdf::text_of(path)?;
+            let statement = super::parse(&text)?;
+            balance_review_text(conn, account, path, &statement, &text)
+        })();
+        if let Ok(Some(mut snapshot)) = parsed { snapshot.source = name; out.push((account, snapshot)); }
+    }
+    Ok(out)
 }
 
 /// Copies the original into the archive under a name from its own hash.
@@ -150,7 +194,25 @@ fn archive(path: &Path, sha: &str, archive_dir: &Path) -> Result<PathBuf> {
 /// The plan may have gone stale while a person looked at it: the second leg
 /// was tied by hand in another window. Then the tying refuses and the whole
 /// import rolls back — half a statement is worse than none.
-pub fn apply(
+/// Rehearse the exact choices on an in-memory SQLite backup before writing.
+/// Files from the rehearsal live only in a private temporary directory.
+pub fn apply(conn: &mut Connection, path: &Path, statement: &Statement, plan: &super::review::Plan, archive_dir: &Path) -> Result<Outcome> {
+    let mut copy = crate::db::open_memory()?;
+    rusqlite::backup::Backup::new(conn, &mut copy)?.run_to_completion(256, std::time::Duration::ZERO, None)?;
+    let mut trial = plan.clone();
+    trial.revision = super::review::revision(&copy)?;
+    let scratch = std::env::temp_dir().join(format!("potok-rehearsal-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _cleanup = Cleanup(scratch.clone());
+    let expected = apply_inner(&mut copy, path, statement, &trial, &scratch)?;
+    anyhow::ensure!(crate::verify::run(&copy)?.ok(), "import rehearsal failed invariant checks; nothing written");
+    let result = apply_inner(conn, path, statement, plan, archive_dir)?;
+    debug_assert_eq!(result.operations_created, expected.operations_created);
+    Ok(result)
+}
+
+fn apply_inner(
     conn: &mut Connection,
     path: &Path,
     statement: &Statement,
@@ -200,7 +262,8 @@ pub fn apply(
         .unwrap_or("unnamed")
         .to_string();
 
-    let transaction = conn.transaction()?;
+    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    anyhow::ensure!(super::review::revision(&transaction)? == plan.revision, "ledger changed after review; review the statement again");
     transaction.execute(
         "insert into import_file (sha256, bank, filename, archived_at, account_id)
          values (?1, ?2, ?3, ?4, ?5)",
@@ -221,6 +284,7 @@ pub fn apply(
         archived_at: archived_at.clone(),
     };
 
+    let mut occurrences = std::collections::HashMap::new();
     for (row, planned) in statement.rows.iter().zip(&plan.rows) {
         let signature = signature(account.id, row);
         transaction.execute(
@@ -238,7 +302,9 @@ pub fn apply(
 
         // The same signature in another file, already turned into an operation,
         // is overlapping statement periods rather than a new spend.
-        if seen_elsewhere(&transaction, &signature, Some(file_id))? {
+        let ordinal = occurrences.entry((signature.clone(), row.amount.minor().signum())).or_insert(0usize);
+        *ordinal += 1;
+        if *ordinal <= occurrences_elsewhere(&transaction, &signature, row.amount.minor(), Some(file_id))? {
             outcome.duplicates_skipped += 1;
             continue;
         }
@@ -725,4 +791,57 @@ Sep 4, 2026 Bread €5.00 €60.00
         let row = statement.posted().next().unwrap();
         assert_ne!(signature(1, row), signature(2, row));
     }
+    #[test]
+    fn overlap_preserves_multiplicity_direction_and_partial_imports() {
+        let scratch = Scratch::new("multiplicity");
+        let mut conn = ledger_with_account(10000);
+        let mut statement = import::parse(SAMPLE).unwrap();
+        let mut row = statement.rows[0].clone();
+        row.description = "SHOP".into(); row.posted = true; row.line_no = 1;
+        row.amount = crate::Money::new(-100, statement.currency);
+        statement.rows = vec![row.clone()];
+        let a = scratch.file("a.txt", "first");
+        assert_eq!(import_as(&mut conn, "Revolut", &a, &statement, &scratch.archive()).unwrap().operations_created, 1);
+        let mut second = row.clone(); second.line_no = 2;
+        statement.rows.push(second);
+        let b = scratch.file("b.txt", "second");
+        let out = import_as(&mut conn, "Revolut", &b, &statement, &scratch.archive()).unwrap();
+        assert_eq!((out.operations_created, out.duplicates_skipped), (1, 1));
+        let c = scratch.file("c.txt", "third");
+        let out = import_as(&mut conn, "Revolut", &c, &statement, &scratch.archive()).unwrap();
+        assert_eq!((out.operations_created, out.duplicates_skipped), (0, 2));
+        row.line_no = 3; row.amount = crate::Money::new(100, statement.currency);
+        statement.rows.push(row);
+        let d = scratch.file("d.txt", "fourth");
+        let out = import_as(&mut conn, "Revolut", &d, &statement, &scratch.archive()).unwrap();
+        assert_eq!((out.operations_created, out.duplicates_skipped), (1, 2));
+        assert_eq!(query::balances(&conn).unwrap()[0].balance.minor(), 9900);
+    }
+
+    #[test]
+    fn a_stale_plan_cannot_write_after_a_local_edit() {
+        let scratch = Scratch::new("stale");
+        let path = scratch.file("a.txt", SAMPLE);
+        let statement = import::parse(SAMPLE).unwrap();
+        let mut conn = ledger_with_account(10000);
+        let plan = import::review::plan(&conn, "Revolut", &path, &statement, chrono::NaiveDate::MAX).unwrap();
+        conn.execute("update account set opening_minor=opening_minor+1", []).unwrap();
+        assert!(apply(&mut conn, &path, &statement, &plan, &scratch.archive()).unwrap_err().to_string().contains("changed after review"));
+        let count: i64 = conn.query_row("select count(*) from import_file", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn failed_rehearsal_leaves_the_original_ledger_untouched() {
+        let scratch = Scratch::new("bad-rehearsal");
+        let path = scratch.file("a.txt", SAMPLE);
+        let statement = import::parse(SAMPLE).unwrap();
+        let mut conn = ledger_with_account(10000);
+        conn.execute("insert into operation(account_id,role,occurred_at,amount_minor,currency,effect_minor) values(1,'transfer','2026-01-01',100,'EUR',100)", []).unwrap();
+        let plan = import::review::plan(&conn, "Revolut", &path, &statement, chrono::NaiveDate::MAX).unwrap();
+        assert!(apply(&mut conn, &path, &statement, &plan, &scratch.archive()).unwrap_err().to_string().contains("rehearsal"));
+        assert_eq!(conn.query_row("select count(*) from operation", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("select count(*) from import_file", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+    }
+
 }

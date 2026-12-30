@@ -58,6 +58,31 @@ iCard prints no running balance, so after its statement is written potok asks
 what the bank shows for that account and reconciles at once (later: `s` on
 Accounts).
 
+From the CLI, review with `potok import <file> --dry-run` first. Proposed links
+show their source line numbers. Before writing, decide each proposed link with
+`--accept-hint <line>` or `--reject-hint <line>` (repeat either option as needed).
+Dry-run opens the ledger read-only. Writing rehearses the same choices on an
+in-memory SQLite copy and checks invariants before applying them to the ledger.
+A ledger changed since review requires a new review. Financial reconciliation
+is reported separately: a successful rehearsal does not establish bank agreement.
+
+Overlapping statements match the number of occurrences and the direction of
+payments, preserving repeated real payments and distinguishing refunds. Existing
+signature strings and imported history are retained; this does not repair old
+duplicates automatically. An old excluded migration row with zero effect still
+has unknown direction and retains its legacy overlap protection.
+
+In Operations, `x` opens actions, including notes, descriptions of manual entries,
+and show/hide bank source. Description edits are undoable; bank descriptions stay
+unchanged. Adjustments use a neutral amount colour and a `correction` label.
+Accounts shows the latest archived Revolut PDF snapshot separately from the
+ledger balance. Its pending sum covers that PDF's period only; the available
+balance must be checked with the bank because other holds may be absent.
+
+`potok correction <account> <+/-amount> <reason> --on YYYY-MM-DD` creates an
+explicit, undoable balance adjustment outside income and spending. It never
+runs automatically to hide an import mismatch.
+
 ## Backups
 
 A copy of the ledger is made once a day by the first command that opens it,

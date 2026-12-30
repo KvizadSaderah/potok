@@ -107,6 +107,12 @@ impl App {
                         }
                     }
                 }
+                if op.source.is_none() {
+                    items.push(item(trs!("Edit description…", "Изменить описание…"), MenuAction::Ask(Ask::OperationDescription(id))));
+                }
+                if op.source.is_some() {
+                    items.push(item(trs!("Show / hide source", "Показать / скрыть источник"), MenuAction::ToggleSource));
+                }
                 items.push(item(trs!("A note of your own…", "Своя заметка…"), MenuAction::Ask(Ask::OperationNote(id))));
                 items.push(item(trs!("A category for this operation only…", "Категория только для этой операции…"), MenuAction::OwnCategory(id)));
                 if op.category_source == Some(detail::CategorySource::Own) {

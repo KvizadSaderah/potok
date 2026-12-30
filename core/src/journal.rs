@@ -36,6 +36,7 @@ pub enum Undo {
     Alias(String, Option<i64>),
     /// Put an operation's previous note back (`None` — there was none).
     OperationNote(i64, Option<String>),
+    OperationDescription(i64, String),
     /// Put a counterparty's previous note back (`None` — there was none).
     Note(String, Option<String>),
     /// Give these operations their own category back — the one they were moved
@@ -104,6 +105,7 @@ impl Undo {
                 ops.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(","),
             ],
             Undo::Alias(alias, was) => vec!["alias".into(), alias.clone(), was.map(|w| w.to_string()).unwrap_or_default()],
+            Undo::OperationDescription(id, was) => vec!["operation-description".into(), id.to_string(), was.clone()],
             Undo::OperationNote(id, was) => vec!["operation-note".into(), id.to_string(), opt(was)],
             Undo::Note(name, was) => vec!["note".into(), name.clone(), opt(was)],
             Undo::Unimport(id) => vec!["unimport".into(), id.to_string()],
@@ -175,6 +177,7 @@ impl Undo {
                 s(1),
             ),
             "alias" => Undo::Alias(s(1), o(2).map(|v| v.parse()).transpose()?),
+            "operation-description" => Undo::OperationDescription(n(1)?, s(2)),
             "operation-note" => Undo::OperationNote(n(1)?, o(2)),
             "note" => Undo::Note(s(1), o(2)),
             "unimport" => Undo::Unimport(n(1)?),
@@ -459,6 +462,7 @@ pub fn undo(conn: &mut Connection, id: i64) -> Result<String> {
                 Ok(())
             })?;
         }
+        Undo::OperationDescription(id, was) => crate::edit::set_description(conn, id, &was)?,
         Undo::OperationNote(id, was) => {
             conn.execute("update operation set note = ?1 where id = ?2", params![was, id])?;
             log(conn, &crate::tr!("the note on #{id} is back", "заметка на #{id} возвращена"), None)?;
@@ -738,6 +742,7 @@ mod tests {
     #[test]
     fn every_undo_survives_being_written_down() {
         let all = [
+            Undo::OperationDescription(1, "Balance correction — amended".into()),
             Undo::Restore(1),
             Undo::Remove(2),
             Undo::Pair(3, 4),

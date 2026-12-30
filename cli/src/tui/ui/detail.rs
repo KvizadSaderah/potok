@@ -201,10 +201,10 @@ pub(super) fn draw_detail(frame: &mut Frame, area: Rect, app: &App, modal: bool)
         Detail::Nothing => vec![hint_line(trs!("details of the row under the cursor go here", "здесь будут подробности о строке под курсором"))],
         Detail::Operation(d) => {
             let line = &d.line;
-            let who = line.counterparty.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| line.description.clone());
+            let who = operation_label(line);
             let mut out = vec![
                 heading(&who),
-                Line::from(Span::styled(line.amount.to_string(), theme::strong().patch(theme::money(line.amount.minor())))),
+                Line::from(Span::styled(line.amount.to_string(), theme::strong().patch(if matches!(d.role.as_str(), "correction" | "transfer" | "passthrough" | "opening_balance") { theme::value() } else { theme::money(line.amount.minor()) }))),
                 Line::raw(""),
                 kv(trs!("date", "дата"), line.occurred_on.clone()),
                 kv(trs!("account", "счёт"), line.account.clone()),
@@ -221,7 +221,10 @@ pub(super) fn draw_detail(frame: &mut Frame, area: Rect, app: &App, modal: bool)
                 (None, _) => "—".into(),
             };
             out.push(kv(trs!("category", "категория"), category));
-            out.push(kv(trs!("note", "заметка"), d.note.clone().unwrap_or_else(|| "—".into())));
+            if let Some(note) = &d.note {
+                out.push(Line::raw("")); out.push(section(trs!("note · x to edit", "заметка · x изменить")));
+                out.push(Line::from(Span::styled(note.clone(), theme::value())));
+            }
             if !d.split.is_empty() {
                 out.push(Line::raw(""));
                 out.push(section(trs!("split", "разбивка")));
@@ -235,9 +238,10 @@ pub(super) fn draw_detail(frame: &mut Frame, area: Rect, app: &App, modal: bool)
                     theme::strong().fg(theme::bad()),
                 )));
             }
-            out.push(Line::raw(""));
-            out.push(section(trs!("description", "описание")));
-            out.push(Line::from(Span::styled(line.description.clone(), theme::value())));
+            if d.role != "correction" && line.description != who && d.note.as_deref() != Some(line.description.as_str()) {
+                out.push(Line::raw("")); out.push(section(trs!("description", "описание")));
+                out.push(Line::from(Span::styled(line.description.clone(), theme::value())));
+            }
             if let Some(pair) = &d.pair {
                 out.push(Line::raw(""));
                 out.push(section(trs!("the other transfer leg", "вторая нога перевода")));
@@ -251,7 +255,8 @@ pub(super) fn draw_detail(frame: &mut Frame, area: Rect, app: &App, modal: bool)
                 out.push(kv(trs!("with", "с кем"), debt.counterparty.clone()));
                 out.push(kv(trs!("movement", "движение"), format!("{} · {}", debt.kind, debt.amount)));
             }
-            if let Some(src) = &d.source {
+            if d.source.is_some() && !app.show_source { out.push(hint_line(trs!("Source collapsed · x — show source", "Источник свёрнут · x — показать"))); }
+            if let Some(src) = d.source.as_ref().filter(|_| app.show_source) {
                 out.push(Line::raw(""));
                 out.push(section(trs!("source", "откуда")));
                 // A moved row has no original statement row — it has saldo's
